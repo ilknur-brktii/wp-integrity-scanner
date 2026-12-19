@@ -1,0 +1,107 @@
+"""Console, JSON and HTML output."""
+from __future__ import annotations
+
+import html
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from .models import ScanResult
+
+COLORS = {
+    "critical": "\033[1;97;41m", "high": "\033[1;91m", "medium": "\033[93m",
+    "low": "\033[96m", "info": "\033[90m", "reset": "\033[0m", "bold": "\033[1m",
+}
+
+
+def _c(key: str, enabled: bool) -> str:
+    return COLORS[key] if enabled else ""
+
+
+def print_console(result: ScanResult, color: bool = True, min_severity: str = "info") -> None:
+    from .models import SEVERITY_ORDER
+    limit = SEVERITY_ORDER.get(min_severity, 4)
+    color = color and sys.stdout.isatty()
+    b, r = _c("bold", color), _c("reset", color)
+
+    print(f"{b}WP Integrity Scanner{r}")
+    print(f"  Root:      {result.root}")
+    print(f"  Version:   {result.wp_version or 'unknown'}")
+    print(f"  Checksums: {result.checksums_source or 'skipped'}")
+    print(f"  Files:     {result.files_scanned}")
+    print()
+
+    shown = [f for f in result.sorted_findings() if SEVERITY_ORDER.get(f.severity, 9) <= limit]
+    if not shown:
+        print("  No findings at this severity level.")
+    current = None
+    for f in shown:
+        if f.category != current:
+            current = f.category
+            print(f"{b}[{current}]{r}")
+        loc = f"{f.path}:{f.line}" if f.line else f.path
+        print(f"  {_c(f.severity, color)}{f.severity.upper():<8}{r} {f.title}  {b}{loc}{r}")
+        if f.detail:
+            print(f"           {f.detail}")
+    print()
+    counts = result.counts()
+    summary = "  ".join(f"{_c(k, color)}{k}: {v}{r}" for k, v in counts.items())
+    print(f"{b}Summary{r}  {summary}")
+    for err in result.errors[:10]:
+        print(f"  ! {err}")
+
+
+def write_json(result: ScanResult, path: Path) -> None:
+    path.write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
+
+
+def write_html(result: ScanResult, path: Path) -> None:
+    counts = result.counts()
+    badge = {"critical": "#b00020", "high": "#e0452b", "medium": "#e8a317", "low": "#2a8fbd", "info": "#7a8394"}
+    rows = []
+    for f in result.sorted_findings():
+        loc = f"{f.path}:{f.line}" if f.line else f.path
+        rows.append(
+            "<tr>"
+            f"<td><span class='sev' style='background:{badge.get(f.severity, '#777')}'>{html.escape(f.severity)}</span></td>"
+            f"<td>{html.escape(f.category)}</td>"
+            f"<td><strong>{html.escape(f.title)}</strong><div class='detail'>{html.escape(f.detail)}</div></td>"
+            f"<td><code>{html.escape(loc)}</code></td>"
+            "</tr>"
+        )
+    cards = "".join(
+        f"<div class='card'><div class='n' style='color:{badge[k]}'>{v}</div><div>{k}</div></div>"
+        for k, v in counts.items()
+    )
+    verdict = ("Action needed" if counts["critical"] or counts["high"]
+               else "Review recommended" if counts["medium"] else "No major issues found")
+    doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WordPress Integrity Report</title>
+<style>
+body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f5f6f8;color:#1c1f26}}
+header{{background:#111827;color:#fff;padding:28px 40px}}
+header h1{{margin:0 0 6px;font-size:24px}} header p{{margin:2px 0;color:#c7ccd6;font-size:14px}}
+main{{padding:28px 40px;max-width:1200px}}
+.verdict{{font-size:20px;font-weight:700;margin-bottom:16px}}
+.cards{{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px}}
+.card{{background:#fff;border-radius:10px;padding:14px 20px;min-width:110px;box-shadow:0 1px 3px rgba(0,0,0,.08);text-transform:capitalize}}
+.card .n{{font-size:28px;font-weight:700}}
+table{{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.08)}}
+th,td{{padding:10px 12px;text-align:left;border-bottom:1px solid #eceef2;vertical-align:top;font-size:14px}}
+th{{background:#fafbfc;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#5b6270}}
+.sev{{color:#fff;border-radius:4px;padding:2px 8px;font-size:12px;text-transform:uppercase}}
+.detail{{color:#5b6270;margin-top:4px;word-break:break-all}} code{{font-size:13px;word-break:break-all}}
+footer{{color:#7a8394;font-size:12px;padding:20px 40px}}
+</style></head><body>
+<header><h1>WordPress Integrity Report</h1>
+<p>Site root: {html.escape(result.root)}</p>
+<p>WordPress {html.escape(result.wp_version or 'unknown')} &middot; checksums: {html.escape(result.checksums_source or 'skipped')} &middot; {result.files_scanned} files scanned</p>
+<p>Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}</p></header>
+<main><div class="verdict">{verdict}</div><div class="cards">{cards}</div>
+<table><thead><tr><th>Severity</th><th>Category</th><th>Finding</th><th>Location</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan=4>No findings.</td></tr>'}</tbody></table></main>
+<footer>Generated by wp-integrity-scanner. Heuristic findings are signals for review, not proof of compromise.</footer>
+</body></html>"""
+    path.write_text(doc, encoding="utf-8")
